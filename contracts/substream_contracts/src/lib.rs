@@ -835,21 +835,20 @@ fn cancel_internal(env: &Env, beneficiary: &Address, stream_id: &Address) {
     let mut sub = get_subscription(env, &key);
     sub.payer.require_auth();
 
-    if env.ledger().timestamp() < sub.start_time + MINIMUM_FLOW_DURATION { panic!("cannot cancel stream: minimum duration not met"); }
+    let now = env.ledger().timestamp();
+    let is_early = now < sub.start_time.saturating_add(MINIMUM_FLOW_DURATION);
 
     // Collect any charges that have accrued so far (zero during the trial window).
     distribute_and_collect(env, beneficiary, stream_id, None);
     sub = get_subscription(env, &key); // Refresh after collect.
 
     if is_early {
-        // The creator is entitled to compensation equal to the full minimum-lock
-        // period even though the subscriber is cancelling early.  This prevents
-        // flash-subscribe attacks where a user subscribes, scrapes content, and
-        // immediately cancels to recover their deposit.
-        //
-        // Penalty = rate_per_second × MINIMUM_FLOW_DURATION (in internal nano
-        // units), capped at the remaining balance so we never overdraw.
-        let min_entitled_nano = sub.tier.rate_per_second
+        // Early cancellation applies a minimum-lock penalty so a subscriber
+        // cannot subscribe, consume gated content, and immediately recover
+        // their deposit before the creator earns anything.
+        let min_entitled_nano = sub
+            .tier
+            .rate_per_second
             .saturating_mul(MINIMUM_FLOW_DURATION as i128);
         let available_nano = sub.balance.max(0);
         let penalty_nano = min_entitled_nano.min(available_nano);
@@ -874,12 +873,23 @@ fn cancel_internal(env: &Env, beneficiary: &Address, stream_id: &Address) {
                     token_client.transfer(&env.current_contract_address(), &creator, &payout);
                 }
             }
+
+            sub.balance = sub
+                .balance
+                .saturating_sub(penalty_tokens.saturating_mul(PRECISION_MULTIPLIER));
         }
+    }
 
     let rate = sub.tier.rate_per_second;
-    let mut total_flow: i128 = env.storage().persistent().get(&DataKey::CurrentFlowRate(stream_id.clone())).unwrap_or(0);
+    let mut total_flow: i128 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::CurrentFlowRate(stream_id.clone()))
+        .unwrap_or(0);
     total_flow = total_flow.saturating_sub(rate);
-    env.storage().persistent().set(&DataKey::CurrentFlowRate(stream_id.clone()), &total_flow);
+    env.storage()
+        .persistent()
+        .set(&DataKey::CurrentFlowRate(stream_id.clone()), &total_flow);
 
     if sub.balance > 0 {
         let token_client = TokenClient::new(env, &sub.token);
@@ -1031,3 +1041,4 @@ mod test;
 mod test_tiny_streams;
 #[cfg(test)]
 mod test_withdrawal_consistency;
+

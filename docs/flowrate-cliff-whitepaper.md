@@ -32,7 +32,7 @@ SubStream uses two related views of value:
 | $t$ | current timestamp |
 | $\ell$ | `last_collected` timestamp |
 | $L$ | trial duration, fixed at $604{,}800$ seconds (7 days) |
-| $D_{\min}$ | minimum duration before cancellation, fixed at $86{,}400$ seconds (24 hours) |
+| $D_{\min}$ | minimum penalty window for early cancellation, fixed at $86{,}400$ seconds (24 hours) |
 | $G$ | grace period after depletion, fixed at $86{,}400$ seconds (24 hours) |
 | $P$ | precision multiplier, fixed at $10^9$ |
 | $r$ | configured flow rate in whole-token units per second |
@@ -310,11 +310,11 @@ but this does not permit the contract to overdraw the vault. Payout remains capp
 
 ### 6.1 Cancellation Sequence
 
-For a valid cancellation, the contract performs the following steps:
+At cancellation time $t_c$, the contract performs the following steps:
 
-1. verify the minimum-duration rule,
-2. settle any charge that has accrued up to the cancellation timestamp,
-3. recompute the remaining internal balance, and
+1. settle any charge that has accrued up to the cancellation timestamp,
+2. if $t_c - t_0 < D_{\min}$, apply an early-cancel penalty,
+3. subtract the subscription's configured rate from the channel-level aggregate flow tracker, and
 4. refund the unspent whole-token amount to the payer.
 
 ### 6.2 Settlement Before Refund
@@ -331,27 +331,49 @@ $$
 \hat B_{\text{post}} = \hat B - \hat A_{\text{cancel}}
 $$
 
-### 6.3 Refund Formula
+### 6.3 Early-Cancel Penalty
 
-The refund is the whole-token floor of the positive post-settlement balance:
+The minimum-duration rule is implemented as a penalty floor, not as a rejection. Define the penalty in internal units as:
+
+$$
+\hat \Pi(t_c) =
+\begin{cases}
+\min(\hat r D_{\min}, \hat B_{\text{post}}), & t_c - t_0 < D_{\min} \\
+0, & t_c - t_0 \ge D_{\min}
+\end{cases}
+$$
+
+For zero-rate tiers, $\hat r = 0$, so $\hat \Pi(t_c) = 0$ even inside the penalty window.
+
+After the penalty is applied, the final internal balance is:
+
+$$
+\hat B_{\text{final}} = \hat B_{\text{post}} - \hat \Pi(t_c)
+$$
+
+This mechanism guarantees a minimum creator entitlement against flash subscribe/cancel behavior. If the remaining balance is smaller than the penalty floor, the entire remaining balance is consumed and the refund becomes zero.
+
+### 6.4 Refund Formula
+
+The refund is the whole-token floor of the positive post-settlement, post-penalty balance:
 
 $$
 R =
 \begin{cases}
-\left\lfloor \dfrac{\hat B_{\text{post}}}{P} \right\rfloor, & \hat B_{\text{post}} > 0 \\
-0, & \hat B_{\text{post}} \le 0
+\left\lfloor \dfrac{\hat B_{\text{final}}}{P} \right\rfloor, & \hat B_{\text{final}} > 0 \\
+0, & \hat B_{\text{final}} \le 0
 \end{cases}
 $$
 
 This is the on-chain form of the simpler conceptual rule:
 
 $$
-\text{refund} = \text{deposit} - \text{accrued amount}
+\text{refund} = \text{deposit} - \text{accrued amount} - \text{early-cancel penalty}
 $$
 
 subject to flooring and non-negativity.
 
-### 6.4 Important Trial Interaction
+### 6.5 Important Trial Interaction
 
 Because the current constants satisfy:
 
@@ -359,24 +381,36 @@ $$
 D_{\min} = 1 \text{ day} < L = 7 \text{ days}
 $$
 
-a subscriber may wait 24 hours, cancel before the cliff ends, and still owe zero usage charge:
+there are two distinct cancellation regimes during the trial itself:
 
 $$
-t_c \in [t_0 + D_{\min}, t_0 + L)
+0 \le t_c - t_0 < D_{\min}
 \Rightarrow
-\hat A_{\text{cancel}} = 0
+\hat A_{\text{cancel}} = 0,\quad
+\hat \Pi(t_c) = \min(\hat r D_{\min}, \hat B_{\text{post}})
 $$
 
-In that case, the refund is simply the deposited amount (up to any sub-token floor effect).
+$$
+D_{\min} \le t_c - t_0 < L
+\Rightarrow
+\hat A_{\text{cancel}} = 0,\quad
+\hat \Pi(t_c) = 0
+$$
+
+So trial status alone does not determine refund size. The first 24 hours are governed by the penalty window, while the remainder of the 7-day cliff can still be cancelled with a full refund (up to whole-token flooring).
 
 ## 7. Minimum Duration Constraint
 
 ### 7.1 Formal Rule
 
-The contract allows cancellation only when:
+The contract does not reject cancellation before $D_{\min}$. Instead, $D_{\min}$ defines the interval in which the creator's minimum entitlement is enforced:
 
 $$
-t - t_0 \ge D_{\min}
+\hat \Pi(t_c) =
+\begin{cases}
+\min(\hat r D_{\min}, \hat B_{\text{post}}), & t_c - t_0 < D_{\min} \\
+0, & t_c - t_0 \ge D_{\min}
+\end{cases}
 $$
 
 with:
@@ -385,17 +419,15 @@ $$
 D_{\min} = 86{,}400 \text{ seconds}
 $$
 
-If:
+Because token transfers occur in whole tokens, the effective transfer value is:
 
 $$
-t - t_0 < D_{\min}
+\Pi = \left\lfloor \dfrac{\hat \Pi(t_c)}{P} \right\rfloor
 $$
-
-the cancellation attempt is rejected.
 
 ### 7.2 Security Rationale
 
-This rule raises the cost of very short subscribe/cancel cycles and prevents same-session churn. It is best interpreted as a minimum lock time on the subscription object itself, not as a guarantee that the subscriber must cross into the paid portion of the stream.
+This rule raises the cost of very short subscribe/cancel cycles without forcing the contract to keep a subscription locked until a hard unlock timestamp. A subscriber may still cancel immediately, but the creator is protected by a minimum payout floor, capped by the remaining balance.
 
 ## 8. Group Subscription Distribution
 
@@ -460,6 +492,27 @@ $$
 
 In practice, the contract performs the split at payout time on the whole-token amount $X$, not continuously per creator at nano precision.
 
+### 8.4 Split of Early-Cancel Penalty
+
+If early cancellation produces a whole-token penalty $\Pi$, the contract uses the same conservative split function as ordinary collections:
+
+$$
+\Pi_i = \left\lfloor \Pi \cdot \frac{p_i}{100} \right\rfloor
+\quad\text{for } i \in \{1,2,3,4\}
+$$
+
+$$
+\Pi_5 = \Pi - \sum_{i=1}^{4} \Pi_i
+$$
+
+Therefore:
+
+$$
+\sum_{i=1}^{5} \Pi_i = \Pi
+$$
+
+This preserves exact conservation across group creators even when the penalty does not divide evenly by the percentage schedule.
+
 ## 9. Security Considerations
 
 ### 9.1 No-Overdraw Collection
@@ -482,7 +535,7 @@ the stream becomes inactive exactly when pending charge matches remaining balanc
 
 ### 9.4 Trial and Minimum-Duration Interaction
 
-The free trial is longer than the minimum cancellation duration. Therefore, the minimum-duration rule mitigates instant churn but does not force the user into the paid phase. This is economically important and should be evaluated explicitly during review.
+The free trial is longer than the minimum penalty window. Therefore, the protocol has three churn regimes: cancellation inside the first 24 hours triggers a penalty floor, cancellation after 24 hours but before 7 days returns the remaining deposit in full, and cancellation after the trial first settles accrued usage. This interaction is economically important and should be evaluated explicitly during review.
 
 ### 9.5 Group Split Determinism
 
@@ -548,7 +601,7 @@ $$
 
 So the creator receives 9 tokens immediately, while the remaining fractional value is preserved for later collection instead of being lost.
 
-### Example 3: Cancellation After Minimum Duration but Before Trial End
+### Example 3: Cancellation During Trial After the Penalty Window
 
 Assume:
 
@@ -559,19 +612,19 @@ Assume:
 Because:
 
 $$
-t_c - t_0 \ge D_{\min}
+D_{\min} < t_c - t_0 < L
 $$
 
-the cancellation is valid. But because:
-
-$$
-t_c < t_0 + L
-$$
-
-the paid phase has not started, so:
+the subscription is still inside the 7-day trial, so:
 
 $$
 \hat A_{\text{cancel}} = 0
+$$
+
+It is also outside the early-cancel penalty window, so:
+
+$$
+\hat \Pi(t_c) = 0
 $$
 
 and:
@@ -579,6 +632,8 @@ and:
 $$
 R = 100 \text{ tokens}
 $$
+
+The subscriber receives all 100 tokens back. By contrast, if the same subscription were cancelled inside the first 24 hours, the trial would still imply zero accrued usage but the early-cancel penalty would consume up to $r D_{\min}$ tokens.
 
 ### Example 4: Group Distribution with Rounding
 
@@ -644,7 +699,7 @@ but the on-chain implementation adds important reviewer-facing details:
 
 - nano-token precision via $P = 10^9$,
 - carried remainder for sub-token continuity,
-- a strict minimum-duration cancellation gate,
+- an early-cancel minimum-entitlement penalty window,
 - capped payout under depletion,
 - deterministic whole-token split rules for group channels, and
 - a piecewise long-duration discount schedule in the charge helper.
