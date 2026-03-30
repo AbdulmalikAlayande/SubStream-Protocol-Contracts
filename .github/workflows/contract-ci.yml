@@ -1,0 +1,82 @@
+name: Contract CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contract-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-checks:
+    name: Rust Tests and Release Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release Wasm target
+        run: cargo build --target wasm32-unknown-unknown --release
+
+  compressed-wasm:
+    name: Compressed Wasm Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Stellar CLI
+        run: |
+          set -euxo pipefail
+          curl -L https://github.com/stellar/stellar-cli/releases/download/v25.1.0/stellar-cli-25.1.0-x86_64-unknown-linux-gnu.tar.gz -o stellar-cli.tar.gz
+          tar -xzf stellar-cli.tar.gz
+          find . -maxdepth 2 -name stellar -type f -exec sudo mv {} /usr/local/bin/ \;
+          stellar --version
+
+      - name: Install Binaryen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+
+      - name: Build and compress contract Wasm
+        run: |
+          cd contracts/substream_contracts
+          make build-compressed
+
+      - name: Upload compressed Wasm artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: compressed-wasm
+          path: contracts/substream_contracts/target/compressed/
